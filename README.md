@@ -1,164 +1,134 @@
-# ShopWise — Zepto Live Scraper (Product Retrieval Agent, Zepto module)
+# ShopWise — Live Scrapers (Zepto + Amazon) and Compare API
 
-Searches Zepto live (no public API exists) and returns structured product
-data as JSON, in the shared ShopWise product schema so it can be merged with
-the Amazon / Blinkit / Instamart scrapers your teammates are building.
+Product Retrieval module of ShopWise. Searches Zepto and Amazon.in live (neither
+offers a public product API), returns products in one shared schema, and ranks
+them across platforms with `/api/compare`.
 
-## 1. Why a headless browser, not `axios`/`requests`
+## Why a headless browser
 
-Zepto is a client-side rendered SPA — the HTML you'd get from a plain HTTP
-GET is basically empty; everything is filled in by JavaScript after load.
-So we use **Puppeteer** to actually run a (headless) Chromium, wait for the
-page to render, and read the DOM. This is standard practice for Zepto,
-Blinkit, and Instamart — your teammates will hit the same constraint.
+Zepto is a client-side rendered SPA and Amazon aggressively blocks plain HTTP
+clients, so both are scraped with **Puppeteer** (headless Chromium + stealth
+plugin). One browser instance is shared; each request uses a fresh tab.
 
-## 2. Setup
+## Setup
 
 ```bash
-cd zepto-scraper
 npm install
-cp .env.example .env
-npm start
+cp .env.example .env     # PORT, DEFAULT_PINCODE, HEADLESS, CACHE_TTL_SECONDS, NAV_TIMEOUT_MS, MAX_RETRIES
+npm start                # http://localhost:5001
 ```
 
-Server starts on `http://localhost:5001`.
+## Endpoints
 
-## 3. Usage
+| Endpoint | Purpose |
+|---|---|
+| `GET /health` | Liveness check |
+| `GET /api/scrape/zepto?query=&pincode=` | Zepto products |
+| `GET /api/scrape/amazon?query=&pincode=` | Amazon.in products (sponsored cards removed) |
+| `GET /api/compare?query=&pincode=` | Scrapes all platforms in parallel and recommends the best option |
 
-```
-GET /api/scrape/zepto?query=<search term>&pincode=<6-digit pincode>
-```
+`/api/compare` options:
+
+| Param | Values | Default |
+|---|---|---|
+| `platforms` | `zepto,amazon` | all registered |
+| `prioritize` | `balanced`, `cheapest`, `fastest`, `trusted` | `balanced` |
+| `basis` | `auto`, `unit` (price per 100 g/ml), `pack` (price of one item) | `auto` |
+| `budget` | max effective cost in ₹ | none |
+| `maxDeliveryMinutes` | e.g. `60`, `1440` | none |
+| `minRating` | e.g. `4` | none |
+| `limit` | results returned | `5` |
+
+If one platform fails (CAPTCHA, layout change), the request still succeeds with
+results from the others, and `platformStatus` reports the failure.
 
 Example:
+
 ```bash
-curl "http://localhost:5001/api/scrape/zepto?query=amul%20milk&pincode=400001"
+curl "http://localhost:5001/api/scrape/amazon?query=amul%20milk&pincode=400001"
+curl "http://localhost:5001/api/compare?query=amul%20milk&pincode=400001&prioritize=cheapest"
 ```
 
-Response:
-```json
-{
-  "platform": "Zepto",
-  "query": "amul milk",
-  "pincode": "400001",
-  "count": 8,
-  "cached": false,
-  "products": [
-    {
-      "platform": "Zepto",
-      "name": "Amul Taaza Toned Milk",
-      "brand": null,
-      "image": "https://cdn.zeptonow.com/...",
-      "mrp": 33,
-      "sellingPrice": 30,
-      "discountPercent": 9,
-      "quantity": "500 ml",
-      "inStock": true,
-      "deliveryEtaMinutes": 10,
-      "rating": null,
-      "ratingCount": null,
-      "productUrl": "https://www.zepto.com/pn/amul-taaza/pvid/xxxx",
-      "pincode": "400001",
-      "fetchedAt": "2026-08-10T10:00:00.000Z"
-    }
-  ]
-}
-```
+## Shared product schema
 
-Or test without the server at all:
-```bash
-node scripts/testQuery.js "maggi noodles" 400001
-```
-
-## 4. How it actually works (pipeline)
-
-1. **`browserManager.js`** — launches one headless Chromium for the whole
-   process (not per-request — that would be far too slow), with the stealth
-   plugin so basic bot-detection heuristics don't flag it, and blocks
-   images/fonts/media requests for speed.
-2. **`setLocation.js`** — Zepto shows different prices/stock per delivery
-   location, so before searching we open the location picker, type the
-   pincode, click the first suggested address, and confirm.
-3. **`zeptoScraper.js`** — types the query into the search box, waits for
-   product cards (`a[data-testid="product-card"]`), auto-scrolls to trigger
-   lazy loading until no new cards appear, then extracts name/price/MRP/
-   quantity/image/URL/stock from each card.
-4. **`normalize.js`** — maps raw scraped fields into the **shared schema**
-   (see below) so downstream agents don't care which platform a product
-   came from.
-5. **`zeptoRoutes.js`** — wraps it as `GET /api/scrape/zepto`, with an
-   in-memory cache (default 3 min) so repeated identical searches don't
-   re-scrape live every time, and retries once on transient failure.
-
-## 5. The shared schema (agree this with your team)
+Every platform scraper must output this shape, so downstream agents never branch on platform.
 
 ```ts
 {
-  platform: string;          // "Zepto" | "Blinkit" | "Amazon" | "Instamart" ...
-  name: string;
-  brand: string | null;
-  image: string | null;
-  mrp: number | null;
-  sellingPrice: number | null;
-  discountPercent: number;
-  quantity: string | null;   // e.g. "500 ml", "1 kg"
+  platform: "Zepto" | "Amazon" | ...;
+  name: string;  brand: string | null;  image: string | null;
+  mrp: number | null;  sellingPrice: number | null;  discountPercent: number;
+  quantity: string | null;            // "500 ml"; for Amazon parsed from the title
   inStock: boolean;
-  deliveryEtaMinutes: number | null;
-  rating: number | null;
-  ratingCount: number | null;
-  productUrl: string;
-  pincode: string;
-  fetchedAt: string;         // ISO timestamp
+  deliveryEtaMinutes: number | null;  // Zepto ~10; Amazon approximated from the delivery date
+  deliveryFee: number | null;         // null = not shown on the listing
+  freeDeliveryAbove: number | null;   // Amazon "free over ₹499"
+  deliveryText: string | null;
+  isPrime: boolean;
+  rating: number | null;  ratingCount: number | null;
+  productUrl: string;  pincode: string;  fetchedAt: string;
 }
 ```
 
-This is the contract the **Offer Analysis Agent**, **Seller Trust Agent**,
-and **Optimization Agent** should consume. Whoever merges the scrapers just
-needs to call each platform's `/api/scrape/<platform>?query=...` and
-concatenate the `products` arrays — no platform-specific branching needed
-downstream.
+## Project structure
 
-## 6. When Zepto changes their site and selectors break
+```
+server.js
+src/
+  config.js
+  browser/browserManager.js     shared Chromium, stealth, blocks images/fonts
+  scraper/
+    setLocation.js              Zepto pincode flow
+    zeptoScraper.js             search, scroll, extract cards
+    setAmazonLocation.js        Amazon "Deliver to" pincode flow + CAPTCHA detection
+    amazonScraper.js            search page extraction (server-rendered, no scrolling)
+  utils/
+    normalize.js                raw fields -> shared schema
+    amazonDelivery.js           parses fee / free-over threshold / ETA from delivery text
+    units.js                    parses pack sizes -> price per 100 g / ml
+  services/platformService.js   fetch + normalize + cache + retry for any platform
+  recommend/scoring.js          weighted ranking under hard constraints
+  routes/                       zeptoRoutes, amazonRoutes, compareRoutes
+scripts/                        testQuery.js, testAmazon.js, testScoring.js
+```
 
-This is not an "if" — quick-commerce sites redeploy their frontend often,
-and hashed CSS classnames (`css-1x2ab3c`) change on every deploy. That's
-why this scraper deliberately avoids CSS classnames and instead:
+## How it works
 
-- Keys off `data-testid` attributes (`product-card`, `address-search-item`)
-  which are far more stable because they're used for the site's own
-  automated tests.
-- Falls back to *pattern matching* inside each card (anything with a `₹` is
-  a price, anything matching `\d+\s?(g|kg|ml|l)` is a quantity) rather than
-  a fixed DOM path.
+1. **Location first.** Prices, stock and delivery are pincode-specific on both platforms, so the pincode is set before every search.
+2. **Search and extract.** Zepto: type the query, scroll lazy-loaded cards, read `data-testid="product-card"`. Amazon: load `/s?k=`, read `div[data-component-type="s-search-result"]`.
+3. **Normalize** to the shared schema, then cache results (default 3 min) and retry transient failures. A CAPTCHA is never retried.
+4. **Compare.** Hard filters (in stock, relevance to the query, budget, max delivery time, min rating, comparable unit) then a weighted score of effective cost, delivery speed and trust. Ratings are Bayesian-shrunk, so 5.0 from 3 reviews does not beat 4.5 from 20,000.
 
-If results suddenly come back empty:
-1. Set `HEADLESS=false` in `.env` and run `node scripts/testQuery.js "test"`
-   to watch the browser and see where it's getting stuck.
-2. Open zepto.com in real Chrome DevTools → Elements tab → inspect a product
-   card → check whether `data-testid="product-card"` still exists. Update
-   `PRODUCT_CARD` in `zeptoScraper.js` if the attribute name changed.
-3. Same for the location flow in `setLocation.js` (`SELECTORS` object).
+## Testing
 
-## 7. Known limitations (be upfront about these in your report/viva)
+```bash
+node scripts/testScoring.js                                  # offline, no browser
+HEADLESS=false node scripts/testQuery.js "milk" 400001       # watch Zepto
+HEADLESS=false node scripts/testAmazon.js "amul milk" 400001 # watch Amazon
+npm start   # then curl the three endpoints above
+```
 
-- **No official API** — this is DOM/browser scraping, which is inherently
-  more fragile than a documented API and can break when Zepto updates their
-  frontend. Mention this as a stated limitation/future-work item.
-- **Rate limiting risk** — scraping too fast from one IP can get throttled
-  or blocked. The cache layer and single-browser-instance design help, but
-  for anything beyond demo/dev scale you'd want request throttling and
-  possibly rotating residential proxies (out of scope for a BE project demo).
-- **Field coverage** — ratings/reviews aren't reliably present on Zepto's
-  search-result cards; they're usually only on the product detail page
-  (PDP). If your Review Analysis Agent needs Zepto reviews specifically,
-  that's a second scraper (`pvid` product page), not this one.
-- **ToS** — scraping is a grey area under most e-commerce ToS. Fine for an
-  academic, low-volume, non-commercial demo; call this out explicitly as a
-  limitation/ethical consideration in your report rather than ignoring it.
+Check that names and prices are real, `productUrl` opens the same product, a nonsense query returns `count: 0` (not a crash), and a different pincode changes results.
 
-## 8. Suggested next steps for your part of the project
+## When something breaks
 
-- [ ] Run `npm install` and confirm `node scripts/testQuery.js "milk"` returns real products.
-- [ ] Tune `SELECTORS` in `setLocation.js` against the current live site (see §6).
-- [ ] Add a `deliveryEtaMinutes` scrape from the actual ETA badge instead of the hardcoded `10`.
-- [ ] Wrap this as a Docker service so teammates don't fight Puppeteer/Chromium install issues on their machines.
-- [ ] Once your teammate's merge branch exists, point their aggregator at `GET /api/scrape/zepto` and confirm the output matches the shared schema in §5.
+Empty results usually mean the site changed its markup.
+
+- Run with `HEADLESS=false` and watch where it stalls (location flow is the most fragile step on both sites).
+- Inspect in DevTools and update `PRODUCT_CARD` / `SELECTORS` in `zeptoScraper.js` and `setLocation.js`, or `CARD` / `SEL` in `amazonScraper.js` and `setAmazonLocation.js`.
+- HTTP 429 with `code: "CAPTCHA"` from Amazon: wait, slow down, or change IP.
+
+## Known limitations
+
+- DOM scraping is fragile and can break when either site redeploys.
+- Rate limiting and bot detection are real risks beyond demo scale (would need throttling and proxies).
+- Zepto search cards rarely show ratings; Amazon ETA is approximate (about noon of the promised day).
+- Delivery fees and platform trust priors in `scoring.js` are placeholder assumptions until the Offer Analysis and Seller Trust agents exist.
+- Cross-platform matching is by query relevance and unit price, not true product identity (embeddings are future work).
+- Scraping may conflict with site terms. Keep it low-volume and academic, and state this in the report.
+
+## Adding a platform (e.g. Flipkart)
+
+1. Write `src/scraper/<platform>Scraper.js` exporting `search<Platform>(query, pincode)` that returns `{ query, pincode, count, products[] }`.
+2. Add one line to `PLATFORMS` in `src/services/platformService.js` and a base URL in `normalize.js`.
+3. Optionally add a route file; `/api/compare` picks the platform up automatically.
